@@ -198,19 +198,63 @@ static int state_read(int pid, u32 *found) {
     found[i] = (u32)v[2 + i];
   return v[1];
 }
+/* The whole record into fd at offset 0 (short writes and EINTR go on), then
+ * fd closed. 1 = written and closed. */
+static int state_fd_put(int fd, const void *v, size_t n, const char *what) {
+  size_t done = 0;
+  int ok;
+  while (done < n) {
+    ssize_t r = write(fd, (const char *)v + done, n - done);
+    if (r < 0 && errno == EINTR)
+      continue;
+    if (r <= 0)
+      break;
+    done += (size_t)r;
+  }
+  ok = done == n;
+  if (!ok)
+    say(0, what, (u32)done, (u32)errno);
+  if (close(fd) != 0 && ok) {
+    say(0, "state: close failed, errno", (u32)errno, 0);
+    ok = 0;
+  }
+  return ok;
+}
+/* Written whole under a name of its own, then renamed over the state file: a
+ * reader (another auxsrc, the plugin) sees the old record or the new one, never
+ * an empty or partial file. Should /dev/shmem refuse the rename (the CIC's
+ * shmem has refused renames with EXDEV), the record is written over the old one
+ * in place, without O_TRUNC: the file is never empty, and the record (always
+ * the same size) goes in one write. */
+#define STATE_TMP CPL_AUXSRC_STATE ".new"
 static int state_put(int pid, const u32 *found, int n) {
-  int v[2 + AX_MAX], fd, i, ok;
+  int v[2 + AX_MAX], fd, i;
   memset(v, 0, sizeof v);
   v[0] = pid;
   v[1] = n;
   for (i = 0; i < n; ++i)
     v[2 + i] = (int)found[i];
-  fd = open(CPL_AUXSRC_STATE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0)
+  unlink(STATE_TMP);
+  fd = open(STATE_TMP, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd >= 0) {
+    if (state_fd_put(fd, v, sizeof v,
+                     "state: write " STATE_TMP " failed, bytes, errno") &&
+        rename(STATE_TMP, CPL_AUXSRC_STATE) == 0)
+      return 1;
+    say(0, "state: temp file and rename not done, errno (written in place)",
+        (u32)errno, 0);
+    unlink(STATE_TMP);
+  } else {
+    say(0, "state: open " STATE_TMP " failed, errno (written in place)",
+        (u32)errno, 0);
+  }
+  fd = open(CPL_AUXSRC_STATE, O_WRONLY | O_CREAT, 0600);
+  if (fd < 0) {
+    say(0, "state: open " CPL_AUXSRC_STATE " failed, errno", (u32)errno, 0);
     return 0;
-  ok = write(fd, v, sizeof v) == sizeof v;
-  close(fd);
-  return ok;
+  }
+  return state_fd_put(fd, v, sizeof v,
+                      "state: write " CPL_AUXSRC_STATE " failed, bytes, errno");
 }
 static int state_write(int pid, const u32 *found, int n) {
   /* right before AuxIn's name is changed: what was found is on the disk */
@@ -346,18 +390,39 @@ static int apnnav_patch_region(unsigned char *ro_va, size_t sz,
    * page_va's target VA color ensures msync(wr_va) invalidates apnnav's
    * D-cache color (and /proc/<pid>/as), while msync(page_va) invalidates
    * ro_va's color. */
-  hint = (void *)((((unsigned long)ro_va + sz + 0x10000u) & ~0x3fffu) |
-                  ((unsigned long)reg->page_va & 0x3000u));
-  wr_va = mmap64(hint, reg->map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
-                 MAP_PHYS | MAP_SHARED, NOFD, paddr);
-  if (wr_va == MAP_FAILED) {
-    say(0, "apnnav: colored mmap64 failed, retrying NULL: errno, hint",
-        (u32)errno, (u32)(unsigned long)hint);
-    wr_va = mmap64(NULL, reg->map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PHYS | MAP_SHARED, NOFD, paddr);
+  /* The hint is only a hint: the mapping may land elsewhere, on another color.
+   * Each try is checked; one on the wrong color is unmapped and the next hint,
+   * 16 KiB on (same color), tried; none on apnnav's color: nothing is written
+   * (a write through the wrong color could stay in a cache line apnnav never
+   * sees). The last try lets the kernel place it (NULL), checked the same. */
+  {
+    int t;
+    unsigned long want = (unsigned long)reg->page_va & 0x3000u;
+    hint = (void *)((((unsigned long)ro_va + sz + 0x10000u) & ~0x3fffu) | want);
+    wr_va = MAP_FAILED;
+    for (t = 0; t < 9; ++t) {
+      void *h = t < 8 ? (void *)((unsigned long)hint + 0x4000u * (unsigned)t)
+                      : NULL;
+      wr_va = mmap64(h, reg->map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PHYS | MAP_SHARED, NOFD, paddr);
+      if (wr_va == MAP_FAILED) {
+        say(0, "apnnav: mmap64 failed: errno, hint", (u32)errno,
+            (u32)(unsigned long)h);
+        continue;
+      }
+      if (((unsigned long)wr_va & 0x3000u) == want)
+        break;
+      say(0, "apnnav: [cpl.apnnav.color_mismatch] wr_va on another D-cache "
+             "color, tried again: wr_va, page_va",
+          (u32)(unsigned long)wr_va, reg->page_va);
+      munmap(wr_va, reg->map_len);
+      wr_va = MAP_FAILED;
+    }
   }
   if (wr_va == MAP_FAILED) {
-    say(0, "apnnav: mmap64 failed, errno", (u32)errno, 0);
+    say(0, "apnnav: [cpl.apnnav.color_mismatch] no mapping on apnnav's D-cache "
+           "color: not patched: idx, page_va",
+        (u32)idx, reg->page_va);
     return AX_ACCESS;
   }
   say(0, "apnnav: mapped page_va, wr_va", (u32)(unsigned long)page_va,
