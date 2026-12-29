@@ -417,6 +417,7 @@ static int g_lib_ready = 0;
 static volatile int g_cp_polling = 0;
 static volatile int g_live_disp = 0;      /* CarPlay video on screen */
 static void fs_off();                     /* page 410 back in its frame (popups.on); HMI thread */
+static void fs_shown();                   /* page 410 in full screen, if it is in front already (popups.on); HMI thread */
 static volatile int g_live_user = 0;      /* user wants CarPlay on screen */
 static volatile int g_screen_vis = -1;    /* last visibility sent to libcicplay (-1 = not sent yet) */
 static void screen_visible_sync() {
@@ -427,6 +428,13 @@ static void screen_visible_sync() {
     clog_val("screen visible", vis);
 }
 static volatile int g_focus_left = 0;     /* picture left by a focus loss (MENU, PDC...) */
+/* The user leaving while the picture is on (leave_mark, before g_live_user goes): when, whether by a key of theirs (CIC
+ * Home, RADIO) rather than a focus or page event alone, the application active until then (-1 not known), and when page
+ * 410 was gone after it (0 not yet). See leave_hold(). */
+static volatile long g_leave_ms = 0, g_leave_gone_ms = 0;
+static volatile int g_leave_key = 0, g_leave_app = -1;
+static volatile int g_leave_pic = 0;      /* 1: our picture was on the screen then and has not been given back since */
+static void leave_mark(int key);
 static long g_live_disp_ms = 0;
 static volatile int g_session_shown = 0;  /* a DSP picture was on screen in this session */
 static volatile int g_bye = 0;            /* Disconnect pressed since the last Connect */
@@ -454,6 +462,7 @@ static int src_away() {
 static void src_away_mark(const char* why) {
     long now = mono_ms();
     g_src_away_ms = now ? now : 1; g_src_back_sent = 0;
+    leave_mark(1);
     g_live_user = 0; g_focus_left = 1;
     screen_visible_sync();
     clog(why);
@@ -661,7 +670,7 @@ static void focus_event(int gained, int has_val) {
     if (has_val && (g_live_disp ? gained != 0 : gained == 0)) return;
     /* MENU / leaving our page while CarPlay is shown -> back to the car UI (session keeps running). */
     if (g_live_disp) {
-        if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) { g_live_user = 0; g_focus_left = 1; screen_visible_sync(); clog("focus lost -> leave CarPlay display"); }
+        if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) { leave_mark(0); g_live_user = 0; g_focus_left = 1; screen_visible_sync(); clog("focus lost -> leave CarPlay display"); }
         return;
     }
     /* Focus came back to the CarPlay page (end of PDC, BACK from the menu...): resume. */
@@ -694,17 +703,19 @@ static void visible_event(int vis) {
     if (g_logs) clog_val("page 410 visible (-1 not known)", vis);
     if (vis < 0) return;
     int hidden_now = g_page_shown && !vis;   /* a real leave, however soon after the picture came */
+    int back_now = !g_page_shown && vis && !g_live_user;   /* back before the display was hidden or stopped (leave_hold) */
     g_page_shown = vis;
+    g_leave_gone_ms = vis ? 0 : mono_ms();
     if (!vis) { tilt_release("page hidden"); tui_keys_release("page hidden"); }
     if (cam_page_event(vis, 1)) return;
     if (g_live_disp) {
-        if (!vis && (hidden_now || (unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL)) { g_live_user = 0; g_focus_left = 1; screen_visible_sync(); clog("page 410 hidden -> leave CarPlay display"); }
+        if (!vis && (hidden_now || (unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL)) { leave_mark(0); g_leave_gone_ms = mono_ms(); g_live_user = 0; g_focus_left = 1; screen_visible_sync(); clog("page 410 hidden -> leave CarPlay display"); }
         /* Opening page 410 while it is up (disp_show) makes HmiMain close it and open it again at once: no leave. Without
            this the picture was hidden under the open page, black with popups.on, until a key. */
         else if (vis && g_focus_left && !g_live_user && g_cp_polling && !src_away()) {
             g_focus_left = 0; g_live_user = 1; screen_visible_sync(); clog("page 410 visible again before the picture was hidden -> stay in CarPlay display");
         }
-        return;
+        if (!back_now) return;   /* no other event follows: after RADIO its application is set again below, else CarPlay is back */
     }
     if (vis && g_focus_left && g_cp_polling) {
         if (src_away()) { clog("page 410 visible right after another audio source took over -> not a return, CarPlay stays off"); src_page_back(); return; }
@@ -1425,6 +1436,7 @@ static void cam_give_back() {
  * and until it has, rgb_show does not bring the picture back. */
 static void cam_leave(const char* why) { g_cam_left = 1; g_live_user = 0; g_focus_left = 1; screen_visible_sync(); clog(why); }
 /* HMI thread, every tick before rgb_tick / menu_hold: 1 a view has the screen. */
+static const char* session_over();
 static int cam_tick() {
     if (!g_cam_b || !g_iba_mgr) return 0;
     if (!g_iba_layer) { g_cam = 0; return 0; }   /* no display: nothing to guard */
@@ -1435,8 +1447,10 @@ static int cam_tick() {
         clog_val("camera guard: libcicplay saw the view first, application then", g_cam_seen_app);
         g_cam_seen = 0;
     }
-    /* The view came and went between two jobs: libcicplay gave the screen back, so it is taken up again as after any view. */
-    if (!v && g_rgb_shown && g_live_user && g_cp_l1_state && g_cp_l1_state() == CPL_L1ST_GIVEN) {
+    /* The view came and went between two jobs: libcicplay gave the screen back, so it is taken up again as after any view.
+       Not after the session's end (Disconnect, ignition off), which gives it back too: taken for a view, that held back
+       the stop's page event, and page 410 stayed in front with an empty window. */
+    if (!v && g_rgb_shown && g_live_user && !session_over() && g_cp_l1_state && g_cp_l1_state() == CPL_L1ST_GIVEN) {
         clog("camera guard: the view is over already"); v = 1;
     }
     if (v) {
@@ -1674,6 +1688,42 @@ static int show_refused_over() {
     g_over_stop = 1;
     return 1;
 }
+/* Any thread, before g_live_user is cleared. A second sign of the same leave (focus, then page 410) changes nothing. */
+static void leave_mark(int key) {
+    if (!g_live_disp || !g_live_user) return;
+    long now = mono_ms();
+    g_leave_pic = g_cp_l1_state && g_cp_l1_state() == CPL_L1ST_TAKEN;
+    g_leave_key = key; g_leave_app = g_cam_app; g_leave_gone_ms = 0;
+    g_leave_ms = now ? now : 1;
+}
+/* Page 410 stays in front for about a second after the user has left (0.85 to 1.1 s in the car's logs), and its window
+ * for the terminal's picture is see-through: without our picture it is a green, noisy or black square in BMW's frame. So
+ * our picture stays until page 410 is gone (and a moment more, for the next page to be drawn), at most this long.
+ * Only a picture that was on the screen, and only until it is first given back (g_leave_pic): a first picture that comes
+ * after the user has left is not shown, nor does one that has gone come back. */
+enum { CPL_LEAVE_HOLD_MS = 2000, CPL_LEAVE_SETTLE_MS = 150 };
+/* CPL_L1AUTO_NO_VIEW: 1 only if the user has left CarPlay for another page and no camera / PDC / video view is up. A
+ * focus loss alone does not tell: it is also the first sign of a view. So either a key of the user's took them away or
+ * another application is active already, and every sign of a view must be readable and off. Memory only, any thread. */
+static int left_no_view() {
+    int ended = g_bye && g_live_disp && g_live_user;   /* Disconnect or ignition off under our picture: no focus was lost */
+    if (!g_cam_b || g_cam || g_cam_left || !(ended || user_left())) return 0;
+    long t = g_leave_ms;
+    if (!ended && (!t || (unsigned long)(mono_ms() - t) > 2UL * CPL_LEAVE_HOLD_MS)) return 0;
+    int app = cam_app();
+    if (app < 0 || cam_view_mem() || *(volatile unsigned long*)iba_a(0x091fda28UL) != 0) return 0;
+    return ended || g_leave_key || (g_leave_app >= 0 && app != g_leave_app);
+}
+/* 1 while our picture stays up after the user has left (above). Any sign of a view, or not being sure of none, ends it
+ * at once. Memory only, any thread. */
+static int leave_hold() {
+    if (!user_left() || !g_leave_pic) return 0;   /* user_left first: leave_mark has set the rest by then */
+    long now = mono_ms(), gone = g_leave_gone_ms;
+    if (!g_bye && left_no_view() && (unsigned long)(now - g_leave_ms) < (unsigned long)CPL_LEAVE_HOLD_MS &&
+        (!gone || (unsigned long)(now - gone) < (unsigned long)CPL_LEAVE_SETTLE_MS)) return 1;
+    g_leave_pic = 0;   /* a no is final for this leave */
+    return 0;
+}
 /* libcicplay's flip thread (cicplay_l1_arm), its L1 mutex held: no call into libcicplay, no log, only memory read. May
  * our picture be on screen now: what rgb_tick and rgb_show check, without L1's own state (libcicplay's). Asked at the
  * first picture and from then on every 20 ms: a no gives the screen back at once, however late our next job comes.
@@ -1681,12 +1731,15 @@ static int show_refused_over() {
  * so a session the user ended would otherwise stay on screen until a stalled job of ours runs. */
 static int l1_auto(int ev) {
     if (ev == CPL_L1AUTO_SHOWN) { g_session_shown = 1; return 1; }
+    if (ev == CPL_L1AUTO_NO_VIEW) return left_no_view();
     if (g_bye) return 0;
     if (g_cam_b && cam_view_mem()) {
         if (!g_cam_seen) { g_cam_seen_app = cam_app(); g_cam_seen = 1; }
+        g_leave_pic = 0;
         return 0;
     }
-    if (!g_iba_layer || g_disp_hidden || *(volatile unsigned long*)iba_a(0x091fda28UL) != 0) return 0;
+    if (!g_iba_layer || g_disp_hidden || *(volatile unsigned long*)iba_a(0x091fda28UL) != 0) { g_leave_pic = 0; return 0; }
+    if (leave_hold()) return 1;
     return !(user_left() || (g_cam_b && (g_cam || (g_cam_left && !g_live_user))));
 }
 static int rgb_show() {
@@ -1696,6 +1749,7 @@ static int rgb_show() {
     /* not while HmiMain shows the camera / video (cid 28) or the video layer 26 is on, nor without a running route:
        later, by rgb_tick */
     if (l1 == CPL_L1ST_OFF || l1 == CPL_L1ST_BLOCKED || *(unsigned long*)iba_a(0x091fda28UL) != 0) return 1;
+    fs_shown();
     if (menu_hide() != 0) return 0;
     g_rgb_shown = 1; g_session_shown = 1;
     /* popups.on: each of HmiMain's lists while the picture is up garbled it for a frame or two; ours stays instead */
@@ -2754,6 +2808,8 @@ static void handle_phone_request_ui(void* app, NativeBackend& b, long now) {
     }
     int phase = g_auto_player.phase, stopped = 0;
     g_show_pending = 0;
+    /* CIC Home first, our picture over page 410 until it is gone (leave_hold); the poll thread then hides it. */
+    if (phase == AUTO_PLAYING && bg_audio_ok() && !g_disp_hidden && tui_go_cic_home("requestUI -> CIC Home")) return;
     if (phase == AUTO_PLAYING && bg_audio_ok() && (g_disp_hidden || disp_hide())) {}
     else if (phase == AUTO_STARTING || phase == AUTO_PLAYING) {
         stopped = 1;
@@ -3561,7 +3617,11 @@ static void keys_restore();
 /* The poll thread's second. While the display start waits only for the phone's video or for auxsrc, it ends as soon as both
  * are there. */
 static void poll_wait(int starting) {
-    if (!starting) { sleep(1); return; }
+    if (!starting && !leave_hold()) { sleep(1); return; }
+    if (!starting) {                             /* the picture goes right after the page (leave_hold) */
+        for (int i = 0; i < 20 && leave_hold(); ++i) { struct timespec t = {0, 50000000}; nanosleep(&t, 0); }
+        return;
+    }
     for (int i = 0; i < 10; ++i) {
         struct timespec t = {0, 100000000}; nanosleep(&t, 0);
         if (!g_cp_busy()) return;
@@ -3660,7 +3720,8 @@ static void* cp_poll_thread(void*) {
             dsp_gate(&dg);   /* during the phone's handshake: a deferred link is made as soon as it can be */
         } else if (want && live_req && hidden_req) {
             hidden_req = 0; clog("user back -> show the hidden picture"); auto_request(6);
-        } else if (!want && live_req && !hidden_req) {
+        } else if (!want && live_req && !hidden_req && !leave_hold()) {
+            if (g_live_disp && g_leave_key && !g_leave_gone_ms) clog("CarPlay left, but page 410 is still in front: its empty window shows");
             /* Background audio: hide the picture and keep the sound if the CIC gave us an
                audio source (auto_tick decides again on the HMI thread and stops if not). */
             /* Left for another source (RADIO): its audio goes too, so the whole display stops. */
@@ -5047,6 +5108,7 @@ static int tui_go_cic_home(const char* why) {
     }
     tilt_release(why);
     tui_keys_release(why);
+    leave_mark(1);
     g_live_user = 0; g_focus_left = 1;
     screen_visible_sync();
     if (g_logs) {
@@ -5322,11 +5384,17 @@ static void fs_request(int on) {
     clog_val("popups.on: TERMINALUI_FULLSCREEN asked for, value", on);
 }
 static void fs_off() { if (g_fs.on) fs_request(0); }
+static volatile int g_fs_vis = 0;   /* page 410's last visible event */
 /* Only with a session: without one page 410 is the plugin's own page and needs its frame (and MENU alone would leave). */
 static void fs_visible(int vis) {
+    if (vis >= 0) g_fs_vis = vis;
     if (vis == 1 && !g_fs.on && g_cp_polling && popups_on()) fs_request(1);
     else if (vis == 0 && g_fs.on) fs_request(0);
 }
+/* The picture comes on (rgb_show). Page 410 can be in front since before the session: HmiMain brings the last page back
+ * when the ignition comes on again, its visible event finds no session yet and none follows, so CarPlay stayed in the
+ * page's frame until the page was left (seen on B1107-501-1123L). */
+static void fs_shown() { if (g_fs_vis == 1) fs_visible(1); }
 static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
     int btn = cpl_button_from_tui_key(k);
