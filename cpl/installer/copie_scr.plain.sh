@@ -84,12 +84,13 @@ inst() {
         rm -f "$2.new"
         return 1
     }
+    # before verify, which takes a while: the CIC's cp gives .new the source's mode when it is done, whatever the umask
+    chmod "$3" "$2.new"
     "$V" verify "$2.new" "$1" || {
         echo "VERIFY_FAIL $2"
         rm -f "$2.new"
         return 1
     }
-    chmod "$3" "$2.new"
     mv -f "$2.new" "$2" || {
         echo "MV_FAIL $2"
         rm -f "$2.new"
