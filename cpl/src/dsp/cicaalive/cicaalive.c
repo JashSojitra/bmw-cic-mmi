@@ -234,9 +234,25 @@ static void cpu_report(uint64_t now)
 
 /* Log writer. Single consumer (g_lqw): the writer thread, or the main thread during shutdown. */
 static pthread_mutex_t g_lqw = PTHREAD_MUTEX_INITIALIZER;
+static const char *g_logpath;
+/* The log's size in the car: past 4 MB it becomes <name>.old, in place of the one before, and a new one is begun. */
+#define LOG_MAX_BYTES (4L * 1024 * 1024)
+static void log_turn(void)
+{
+    char old[128]; int f; struct stat a, b;
+    if (lseek(fileno(g_log), 0, SEEK_END) <= LOG_MAX_BYTES || strlen(g_logpath) + 5 > sizeof old) return;
+    strcpy(old, g_logpath); strcat(old, ".old");
+    /* path gone (the stick took it away) or another file (another cicaalive turned it): only follow it */
+    if (!fstat(fileno(g_log), &a) && !stat(g_logpath, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino
+        && rename(g_logpath, old)) return;   /* stays as it is */
+    f = open(g_logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (f < 0) return;
+    dup2(f, fileno(g_log)); close(f);
+}
 static volatile int g_lq_quit;
 static void lg_drain(void)
 {
+    int wrote = 0;
     pthread_mutex_lock(&g_lqw);
     while (g_log && g_lq.r != g_lq.w) {
         uint32_t r = g_lq.r, n = g_lq.w - r, o = r & (LGQ_SZ - 1); uint64_t t0; ssize_t k;
@@ -246,7 +262,9 @@ static void lg_drain(void)
         t0 = now_us(); k = write(fileno(g_log), g_lqb + o, n); t0 = now_us() - t0;
         if (t0 > g_lq.wr_max_us) g_lq.wr_max_us = (uint32_t)t0;
         g_lq.r = r + (k > 0 ? (uint32_t)k : n);   /* a failed write drops these bytes, as fflush did */
+        wrote = 1;
     }
+    if (wrote && g_logpath) log_turn();   /* all is written: at the end of a line */
     pthread_mutex_unlock(&g_lqw);
 }
 static void *lg_thread(void *u) { (void)u; thr_mark(TH_WRITER); while (!g_lq_quit) { lg_drain(); usleep(20000); } return 0; }
@@ -1496,7 +1514,7 @@ int main(int argc, char **argv)
     g_parent_pid = getppid();
     dsp_cv_init();
     g_quit = 0; g_lq_quit = 0; g_cb_started = 0;
-    g_log = logp ? fopen(logp, "a") : 0;
+    g_log = logp ? fopen(logp, "a") : 0; g_logpath = logp;
     signal(SIGPIPE, SIG_IGN);
     if (g_log) g_logfd = fileno(g_log);
     { struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
